@@ -19,13 +19,16 @@
 // All views share one incumbent bound, so every view only searches for
 // something strictly shorter than the best so far, phase-2 results
 // are cached by subgroup state across views and cubes, and each
-// phase-2 completion is the shortest one for its endpoint (the
-// phase-2 search deepens iteratively from its pruning-table lower
-// bound). The set's node budget is spent in two stages: shallow
-// runs (phase 1 up to 12 moves) over the first four views,
-// round-robin across cubes, then concentrated deep runs (phase 1
-// past 12, where endpoints with a short phase 2 can still win) on
-// the longest solutions.
+// phase-2 completion is the shortest one for its endpoint: lengths
+// up to eight come from a meet-in-the-middle table of exact phase-2
+// distances (breadth-first from the solved subgroup state, one extra
+// step covers nine), longer ones from a phase-2 search that deepens
+// iteratively from its pruning-table lower bound. The set's node
+// budget is spent in two stages: shallow runs (phase 1 up to 12
+// moves) over all six views, round-robin across cubes, then
+// concentrated deep runs (phase 1 past 12, where endpoints with a
+// short phase 2 can still win), allocated by remaining score room
+// discounted by nodes already spent.
 //
 // Determinism: the search budget is counted in search nodes, never in
 // wall-clock time, and nothing reads the clock, randomness or the
@@ -685,9 +688,155 @@ const cornerAllDist = bfsSingle(N_CPERM, cpermMove, ALL_MOVES);
 const cperm6SliceDist = bfsPair(N_CPERM6, N_SLICE, cperm6Move, sliceMove, ALL_MOVES);
 const cornerSliceDist = bfsPair(N_CPERM, N_SPERM, cpermMove, spermMove, PHASE2_MOVES);
 const edgeSliceDist = bfsPair(N_EPERM, N_SPERM, epermMove, spermMove, PHASE2_MOVES);
+// edgeDist2: exact phase-2 distance to bring the U/D edges home
+// (slice order ignored); an ordering signal for phase-1 children.
+const edgeDist2 = bfsSingle(N_EPERM, epermMove, PHASE2_MOVES);
+// cornerDist2: exact phase-2 distance to bring the corners home
+// (edges ignored); an ordering signal for phase-1 children.
+const cornerDist2 = bfsSingle(N_CPERM, cpermMove, PHASE2_MOVES);
 
 // Cache of phase-2 results by subgroup state (see startPhase2).
 const phase2Cache = new Map();
+
+// Phase-2 meet-in-the-middle table: exact phase-2 distances up to
+// MEET_DEPTH, by BFS from the solved subgroup state over
+// (cperm, eperm, sperm). Entries are packed as key * 4096 +
+// move * 16 + dist in a sorted Float64Array (key < 2^36, so the
+// packing is exact); `move` is the BFS step that reached the
+// state, so a shortest phase-2 solution is read off by walking
+// inverse moves back to the solved state. An endpoint absent
+// from the table needs at least MEET_DEPTH + 1 phase-2 moves.
+const MEET_DEPTH = 8;
+function buildMeetTable() {
+  let visited = new Float64Array([0]);
+  let frontier = new Float64Array([0]);
+  for (let d = 0; d < MEET_DEPTH; d++) {
+    const cand = [];
+    for (let i = 0; i < frontier.length; i++) {
+      const key = Math.floor(frontier[i] / 4096);
+      const sperm = key % N_SPERM;
+      const eperm = Math.floor(key / N_SPERM) % N_EPERM;
+      const cperm = Math.floor(key / (N_SPERM * N_EPERM));
+      const cBase = cperm * 18;
+      const eBase = eperm * 18;
+      const sBase = sperm * 18;
+      for (let k = 0; k < PHASE2_MOVES.length; k++) {
+        const m = PHASE2_MOVES[k];
+        const nk = (cpermMove[cBase + m] * N_EPERM + epermMove[eBase + m]) * N_SPERM + spermMove[sBase + m];
+        cand.push(nk * 4096 + m * 16 + (d + 1));
+      }
+    }
+    const candArr = Float64Array.from(cand);
+    candArr.sort();
+    const fresh = [];
+    let prevKey = -1;
+    for (let i = 0; i < candArr.length; i++) {
+      const key = Math.floor(candArr[i] / 4096);
+      if (key === prevKey) continue;
+      prevKey = key;
+      fresh.push(candArr[i]);
+    }
+    const freshArr = Float64Array.from(fresh);
+    const merged = new Float64Array(visited.length + freshArr.length);
+    const added = [];
+    let a = 0;
+    let b = 0;
+    let w = 0;
+    while (a < visited.length && b < freshArr.length) {
+      const ka = Math.floor(visited[a] / 4096);
+      const kb = Math.floor(freshArr[b] / 4096);
+      if (ka < kb) merged[w++] = visited[a++];
+      else if (kb < ka) { merged[w++] = freshArr[b]; added.push(freshArr[b]); b++; }
+      else { merged[w++] = visited[a++]; b++; }
+    }
+    while (a < visited.length) merged[w++] = visited[a++];
+    while (b < freshArr.length) { merged[w++] = freshArr[b]; added.push(freshArr[b]); b++; }
+    visited = merged.subarray(0, w);
+    frontier = Float64Array.from(added);
+  }
+  return visited;
+}
+const meetTable = buildMeetTable();
+
+function meetLookup(key) {
+  const target = key * 4096;
+  let lo = 0;
+  let hi = meetTable.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const p = meetTable[mid];
+    if (p < target) lo = mid + 1;
+    else if (p >= target + 4096) hi = mid - 1;
+    else return p;
+  }
+  return -1;
+}
+function meetMoves(cperm, eperm, sperm) {
+  const moves = [];
+  let c = cperm;
+  let e = eperm;
+  let s = sperm;
+  for (;;) {
+    const p = meetLookup((c * N_EPERM + e) * N_SPERM + s);
+    if (p % 16 === 0) break;
+    const inv = invertMove(Math.floor((p % 4096) / 16));
+    moves.push(inv);
+    c = cpermMove[c * 18 + inv];
+    e = epermMove[e * 18 + inv];
+    s = spermMove[s * 18 + inv];
+  }
+  return moves;
+}
+
+// Merge adjacent same-face moves (combining quarter turns,
+// dropping cancellations). Never lengthens a solution; applied
+// to candidates whose phase-2 part came from the meet table,
+// whose first move may share the phase-1 last move's face.
+function mergeMoves(moves) {
+  const stack = [];
+  for (const m of moves) {
+    let cur = m;
+    while (stack.length && moveFace(stack[stack.length - 1]) === moveFace(cur)) {
+      const top = stack.pop();
+      const r = ((top % 3) + 1 + (cur % 3) + 1) % 4;
+      if (r === 0) { cur = -1; break; }
+      cur = moveFace(top) * 3 + (r - 1);
+    }
+    if (cur >= 0) stack.push(cur);
+  }
+  return stack;
+}
+
+// Combined transition tables for the phase-1 inner loop: one
+// lookup yields the child's slice and twist (or flip) together.
+// STtrans[(slice * N_TWIST + twist) * 18 + m] = slice' | twist' << 9
+// SFtrans[(slice * N_FLIP + flip) * 18 + m]   = slice' | flip' << 9
+function buildSTtrans() {
+  const table = new Int32Array(N_SLICE * N_TWIST * 18);
+  for (let s = 0; s < N_SLICE; s++) {
+    for (let t = 0; t < N_TWIST; t++) {
+      const base = (s * N_TWIST + t) * 18;
+      const sBase = s * 18;
+      const tBase = t * 18;
+      for (let m = 0; m < 18; m++) table[base + m] = sliceMove[sBase + m] | (twistMove[tBase + m] << 9);
+    }
+  }
+  return table;
+}
+function buildSFtrans() {
+  const table = new Int32Array(N_SLICE * N_FLIP * 18);
+  for (let s = 0; s < N_SLICE; s++) {
+    for (let f = 0; f < N_FLIP; f++) {
+      const base = (s * N_FLIP + f) * 18;
+      const sBase = s * 18;
+      const fBase = f * 18;
+      for (let m = 0; m < 18; m++) table[base + m] = sliceMove[sBase + m] | (flipMove[fBase + m] << 9);
+    }
+  }
+  return table;
+}
+const STtrans = buildSTtrans();
+const SFtrans = buildSFtrans();
 
 // ---------------------------------------------------------------------
 // The search. One Search object owns the incumbent (best solution so
@@ -739,6 +888,7 @@ class Search {
     const epFlat = new Int32Array(40 * 12);
     const epSrc = MOVES.map((mv) => Int32Array.from(mv.ep));
     const spermScratch = new Int32Array(4);
+    const seqScratch = new Int32Array(8);
 
     let nodes = 0;
     let stop = false;
@@ -819,18 +969,54 @@ class Search {
       const limit = cap - d1;
       if (limit < 0 || b2(cperm, eperm, sperm) > limit) return;
       const lastFace = d1 === 0 ? 6 : (path[d1 - 1] / 3) | 0;
+      // The meet table gives the exact phase-2 length whenever it
+      // is at most MEET_DEPTH (one extra step covers MEET_DEPTH +
+      // 1), so most good endpoints never pay for a dive. A
+      // candidate is merged at the phase junction before it is
+      // measured, since a meet-table completion may start with
+      // the phase-1 last move's face.
+      const recordCandidate = (moves2) => {
+        const full = Array.from(path.subarray(0, d1));
+        for (const m of moves2) full.push(m);
+        const merged = mergeMoves(full);
+        if (merged.length < this.best) {
+          this.best = merged.length;
+          this.bestMoves = merged;
+        }
+      };
+      const mp = meetLookup((cperm * N_EPERM + eperm) * N_SPERM + sperm);
+      if (mp >= 0) {
+        nodes++;
+        if ((mp % 16) <= limit) recordCandidate(meetMoves(cperm, eperm, sperm));
+        return;
+      }
+      if (limit >= MEET_DEPTH + 1) {
+        const cBase2 = cperm * 18;
+        const eBase2 = eperm * 18;
+        const sBase2 = sperm * 18;
+        for (let k = 0; k < PHASE2_MOVES.length; k++) {
+          const m = PHASE2_MOVES[k];
+          const cp = meetLookup((cpermMove[cBase2 + m] * N_EPERM + epermMove[eBase2 + m]) * N_SPERM + spermMove[sBase2 + m]);
+          if (cp >= 0 && (cp % 16) === MEET_DEPTH) {
+            nodes++;
+            const moves2 = [m];
+            for (const mm of meetMoves(cpermMove[cBase2 + m], epermMove[eBase2 + m], spermMove[sBase2 + m])) moves2.push(mm);
+            recordCandidate(moves2);
+            return;
+          }
+        }
+      }
       // A subgroup state's phase-2 distance depends only on its
-      // coordinates and the last face turned, so results are cached
-      // across views and cubes: a cached entry either proves the
-      // state needs more than some moves, or holds a solution.
+      // coordinates and the last face turned, so dive results are
+      // cached across views and cubes: a cached entry either
+      // proves the state needs more than some moves, or holds a
+      // solution.
       const key = ((cperm * N_EPERM + eperm) * N_SPERM + sperm) * 7 + lastFace;
       const hit = phase2Cache.get(key);
       if (hit !== undefined) {
         nodes++; // a cache hit still costs a node of budget
         if (hit.moves !== null && hit.moves.length <= limit) {
-          for (let i = 0; i < hit.moves.length; i++) path[d1 + i] = hit.moves[i];
-          this.best = d1 + hit.moves.length;
-          this.bestMoves = Array.from(path.subarray(0, this.best));
+          recordCandidate(hit.moves);
           return;
         }
         if (hit.lb > limit) return;
@@ -844,11 +1030,13 @@ class Search {
       // exact distance rather than an upper bound mistaken for one.
       foundLen = -1;
       let solved2 = false;
-      for (let lim = b2(cperm, eperm, sperm); lim <= limit && !stop; lim++) {
+      const diveLo = Math.max(b2(cperm, eperm, sperm), MEET_DEPTH + 2, hit !== undefined ? hit.lb : 0);
+      for (let lim = diveLo; lim <= limit && !stop; lim++) {
         if (phase2(d1, lim, cperm, eperm, sperm, lastFace)) {
           solved2 = true;
           break;
         }
+        phase2Cache.set(key, { lb: lim + 1, moves: hit !== undefined ? hit.moves : null });
       }
       if (solved2) {
         const moves = Array.from(path.subarray(d1, foundLen));
@@ -890,17 +1078,25 @@ class Search {
       const next = next1L[lastFace];
       const buf = candStack[depth];
       let n = 0;
-      const tBase = twist * 18;
-      const fBase = flip * 18;
-      const sBase = slice * 18;
+      const epOff = depth * 12;
+      const stBase = (slice * N_TWIST + twist) * 18;
+      const sfBase = (slice * N_FLIP + flip) * 18;
       const cBase = cperm * 18;
       const c6Base = cperm6 * 18;
       for (let k = 0; k < next.length; k++) {
         const m = next[k];
-        const t2 = twistMoveL[tBase + m];
-        const f2 = flipMoveL[fBase + m];
-        const s2 = sliceMoveL[sBase + m];
-        const bb = b1(t2, f2, s2);
+        const st = STtrans[stBase + m];
+        const s2 = st & 511;
+        const t2 = st >> 9;
+        let bb = sliceTwistL[s2 * N_TWIST + t2];
+        if (bb > remaining - 1) continue;
+        const sf = SFtrans[sfBase + m];
+        const f2 = sf >> 9;
+        const sfb = sliceFlipL[s2 * N_FLIP + f2];
+        if (sfb > bb) bb = sfb;
+        if (bb > remaining - 1) continue;
+        const tf = twistFlipL[t2 * N_FLIP + f2];
+        if (tf > bb) bb = tf;
         if (bb > remaining - 1) continue;
         const c2 = cpermMoveL[cBase + m];
         let key = bb;
@@ -909,7 +1105,7 @@ class Search {
         const c62 = cperm6SliceL[cperm6MoveL[c6Base + m] * N_SLICE + s2];
         if (c62 > key) key = c62;
         if (depth + 1 + key >= this.best) continue;
-        buf[n++] = key * 32 + m;
+        buf[n++] = key * 1024 + cornerDist2[c2] * 32 + m;
       }
       for (let i = 1; i < n; i++) {
         const v = buf[i];
@@ -920,13 +1116,14 @@ class Search {
         }
         buf[j + 1] = v;
       }
-      const epOff = depth * 12;
       for (let i = 0; i < n; i++) {
         const m = buf[i] & 31;
         const src = epSrc[m];
         for (let j = 0; j < 12; j++) epFlat[epOff + 12 + j] = epFlat[epOff + src[j]];
         path[depth] = m;
-        phase1(depth + 1, remaining - 1, twistMoveL[tBase + m], flipMoveL[fBase + m], sliceMoveL[sBase + m], cpermMoveL[cBase + m], cperm6MoveL[c6Base + m], (m / 3) | 0);
+        const st = STtrans[stBase + m];
+        const sf = SFtrans[sfBase + m];
+        phase1(depth + 1, remaining - 1, st >> 9, sf >> 9, st & 511, cpermMoveL[cBase + m], cperm6MoveL[c6Base + m], (m / 3) | 0);
         if (stop) return;
       }
     };
@@ -996,8 +1193,8 @@ function viewsOf(state) {
 
 const SHALLOW_VIEW_NODES = 1600000; // per shallow view run
 const DEEP_VIEW_NODES = 6000000; // per deep view run
-const STAGE_A_BUDGET = 18500000; // shallow stage across the set
-const TOTAL_NODE_BUDGET = 24500000; // across the whole set
+const STAGE_A_BUDGET = 26000000; // shallow stage across the set
+const TOTAL_NODE_BUDGET = 52000000; // across the whole set
 const TARGET_MOVES = 14; // at or under this, no cube can score more
 
 function solveSet(states) {
@@ -1011,6 +1208,7 @@ function solveSet(states) {
       shallowDone: new Set(),
       deepDone: new Set(),
       deepRuns: 0,
+      nodes: 0,
     };
   });
   let spent = 0;
@@ -1023,6 +1221,7 @@ function solveSet(states) {
     const view = job.views[viewIndex];
     const exhausted = job.search.runView(view.state, budget, deep, job.shallowDone.has(viewIndex));
     spent += Math.min(job.search.nodes, budget);
+    job.nodes += Math.min(job.search.nodes, budget);
     if (job.search.best < before) {
       job.solution = view.unmap(job.search.bestMoves);
     }
@@ -1035,8 +1234,8 @@ function solveSet(states) {
   // Cubes already at 16 moves sit out the remaining shallow
   // rounds (the deep stage can still improve them).
   let emptyRounds = 0;
-  for (let round = 0; spent < STAGE_A_BUDGET && emptyRounds < 4; round++) {
-    const viewIndex = round % 4;
+  for (let round = 0; spent < STAGE_A_BUDGET && emptyRounds < 6; round++) {
+    const viewIndex = round % 6;
     let anyWork = false;
     for (let k = 0; k < jobs.length; k++) {
       if (spent >= STAGE_A_BUDGET) break;
@@ -1067,11 +1266,16 @@ function solveSet(states) {
   // included in the run).
   while (spent < TOTAL_NODE_BUDGET) {
     let pick = -1;
+    let pickScore = -1;
     for (let i = 0; i < jobs.length; i++) {
       const job = jobs[i];
       if (job.solution.length <= TARGET_MOVES) continue;
       if (job.deepDone.size >= job.views.length) continue;
-      if (pick < 0 || job.solution.length > jobs[pick].solution.length) pick = i;
+      const score = (job.solution.length - 13) / (1 + job.nodes / 2000000);
+      if (score > pickScore) {
+        pickScore = score;
+        pick = i;
+      }
     }
     if (pick < 0) break;
     const job = jobs[pick];
