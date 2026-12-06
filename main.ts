@@ -838,6 +838,7 @@ function buildSFtrans() {
 const STtrans = buildSTtrans();
 const SFtrans = buildSFtrans();
 
+
 // ---------------------------------------------------------------------
 // The search. One Search object owns the incumbent (best solution so
 // far, shared across views) and a node budget for the current view.
@@ -1193,8 +1194,8 @@ function viewsOf(state) {
 
 const SHALLOW_VIEW_NODES = 1600000; // per shallow view run
 const DEEP_VIEW_NODES = 6000000; // per deep view run
-const STAGE_A_BUDGET = 26000000; // shallow stage across the set
-const TOTAL_NODE_BUDGET = 52000000; // across the whole set
+const STAGE_A_BUDGET = 22000000; // shallow stage across the set
+const TOTAL_NODE_BUDGET = 34000000; // across the whole set
 const TARGET_MOVES = 14; // at or under this, no cube can score more
 
 function solveSet(states) {
@@ -1207,7 +1208,7 @@ function solveSet(states) {
       solution: null,
       shallowDone: new Set(),
       deepDone: new Set(),
-      deepRuns: 0,
+      deepRuns: 0, deepStall: 0,
       nodes: 0,
     };
   });
@@ -1234,11 +1235,11 @@ function solveSet(states) {
   // Cubes already at 16 moves sit out the remaining shallow
   // rounds (the deep stage can still improve them).
   let emptyRounds = 0;
-  for (let round = 0; spent < STAGE_A_BUDGET && emptyRounds < 6; round++) {
+  for (let round = 0; (spent < STAGE_A_BUDGET || jobs.some((j) => j.solution === null)) && emptyRounds < 6; round++) {
     const viewIndex = round % 6;
     let anyWork = false;
     for (let k = 0; k < jobs.length; k++) {
-      if (spent >= STAGE_A_BUDGET) break;
+      if (spent >= STAGE_A_BUDGET && jobs.every((j) => j.solution !== null)) break;
       const job = jobs[(round + k) % jobs.length];
       if (job.solution !== null && job.solution.length <= 16) continue;
       if (job.shallowDone.has(viewIndex)) continue;
@@ -1269,8 +1270,10 @@ function solveSet(states) {
     let pickScore = -1;
     for (let i = 0; i < jobs.length; i++) {
       const job = jobs[i];
+      if (job.solution === null) continue;
       if (job.solution.length <= TARGET_MOVES) continue;
       if (job.deepDone.size >= job.views.length) continue;
+      if (job.deepStall >= 1) continue;
       const score = (job.solution.length - 13) / (1 + job.nodes / 2000000);
       if (score > pickScore) {
         pickScore = score;
@@ -1282,8 +1285,10 @@ function solveSet(states) {
     let viewIndex = (2 + job.deepRuns) % job.views.length;
     while (job.deepDone.has(viewIndex)) viewIndex = (viewIndex + 1) % job.views.length;
     const budget = Math.min(DEEP_VIEW_NODES, TOTAL_NODE_BUDGET - spent);
+    const lenBefore = job.solution.length;
     const exhausted = runOne(job, viewIndex, budget, true);
     job.deepRuns++;
+    if (job.solution.length < lenBefore) job.deepStall = 0; else job.deepStall++;
     if (exhausted) job.deepDone.add(viewIndex);
   }
   return jobs.map((job) => job.solution);
